@@ -9,7 +9,7 @@ description = "Egress allowlist and kernel blocklist that fails closed: declare 
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [{name = "Aither World", email = "dev@aitherium.com"}]
-license = {text = "MIT"}
+license = {text = "LicenseRef-MITNC-1.0"}
 
 [project.scripts]
 awwall = "awwall.cli:main"
