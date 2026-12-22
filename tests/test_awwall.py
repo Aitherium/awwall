@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from awwall import Policy, AllowRule
+from awwall import Policy, AllowRule, DenyRule, merge_hosts_file, HOSTS_BLOCK_BEGIN, HOSTS_BLOCK_END
 
 class TestAllowRule:
     """Test AllowRule creation."""
@@ -316,6 +316,111 @@ class TestFailClosed:
         allowed, rule = policy.check("example.com")
         assert allowed, "Any matching rule should allow"
         assert rule is not None
+
+
+class TestDenyAndCIDR:
+    """Test explicit deny rules, IPv4/IPv6 CIDRs, nftables, and hosts blocklist."""
+
+    def test_deny_overrides_allow(self):
+        policy = Policy(
+            rules=[AllowRule("example.com", "domain")],
+            deny_rules=[DenyRule("bad.example.com", "domain", "blocked")],
+        )
+        allowed, rule = policy.check("bad.example.com")
+        assert not allowed
+        assert isinstance(rule, DenyRule)
+        assert rule.pattern == "bad.example.com"
+
+        allowed_ok, ok_rule = policy.check("good.example.com")
+        assert allowed_ok
+        assert isinstance(ok_rule, AllowRule)
+
+    def test_blocklist_mode_default_allow(self):
+        policy = Policy(
+            deny_rules=[
+                DenyRule("anthropic.com", "domain"),
+                DenyRule("160.79.104.0/21", "cidr"),
+                DenyRule("2607:6bc0::/32", "cidr"),
+            ],
+            default_action="allow",
+        )
+        assert policy.check("api.anthropic.com")[0] is False
+        assert policy.check("160.79.104.10")[0] is False
+        assert policy.check("2607:6bc0::10")[0] is False
+        assert policy.check("[2607:6bc0::10]")[0] is False
+        assert policy.check("160.79.104.0/23")[0] is False
+        assert policy.check("aitherium.com") == (True, None)
+        assert policy.check("") == (False, None)
+
+    def test_invalid_cidr_rejected(self):
+        with pytest.raises(ValueError):
+            Policy.from_dict({
+                "rules": [],
+                "deny_rules": [{"pattern": "999.999.999.999/24", "rule_type": "cidr"}],
+            })
+
+    def test_roundtrip_with_deny_and_default_action(self):
+        original = {
+            "rules": [{"pattern": "aitherium.com", "rule_type": "domain", "description": "core"}],
+            "deny_rules": [
+                {"pattern": "160.79.104.0/21", "rule_type": "cidr", "description": "range"},
+                {"pattern": "claude.ai", "rule_type": "domain", "description": "web"},
+            ],
+            "default_action": "allow",
+        }
+        pol = Policy.from_dict(original)
+        assert pol.to_dict() == original
+
+    def test_nftables_emit_and_collapse(self):
+        policy = Policy(
+            deny_rules=[
+                DenyRule("160.79.104.0/21", "cidr"),
+                DenyRule("160.79.104.0/23", "cidr"),
+                DenyRule("153.61.0.0/16", "cidr"),
+                DenyRule("2607:6bc0::/32", "cidr"),
+            ],
+            default_action="allow",
+        )
+        v4, v6 = policy.blocked_cidrs()
+        assert v4 == ["153.61.0.0/16", "160.79.104.0/21"]
+        assert v6 == ["2607:6bc0::/32"]
+
+        nft = policy.to_nftables_format("awwall_blocklist")
+        assert "table inet awwall_blocklist" in nft
+        assert "delete table inet awwall_blocklist" in nft
+        assert "160.79.104.0/21" in nft
+        assert "2607:6bc0::/32" in nft
+        assert "priority filter - 15" in nft
+        assert "reject with icmp type admin-prohibited" in nft
+        assert "reject with icmpv6 type admin-prohibited" in nft
+
+        with pytest.raises(ValueError):
+            policy.to_nftables_format("bad;table")
+
+    def test_hosts_blocklist_merge_idempotent(self):
+        policy = Policy(
+            deny_rules=[
+                DenyRule("claude.ai", "domain"),
+                DenyRule("downloads.claude.ai", "exact"),
+            ],
+            default_action="allow",
+        )
+        existing = "127.0.0.1 localhost\n100.64.0.1 dgx-spark\n"
+        block = policy.to_hosts_blocklist()
+        assert HOSTS_BLOCK_BEGIN in block
+        assert "0.0.0.0 claude.ai" in block
+        assert ":: claude.ai" in block
+        assert "0.0.0.0 www.claude.ai" in block
+        assert "0.0.0.0 downloads.claude.ai" in block
+
+        once = merge_hosts_file(existing, block)
+        twice = merge_hosts_file(once, block)
+        assert once == twice
+        assert "127.0.0.1 localhost" in once
+        assert "100.64.0.1 dgx-spark" in once
+        assert once.count(HOSTS_BLOCK_BEGIN) == 1
+        assert once.count(HOSTS_BLOCK_END) == 1
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

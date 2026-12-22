@@ -16,18 +16,17 @@
     "awnet",
     "awtunnel",
     "awnode",
-    "awdk",
-    "awport"
+    "awdk"
   ],
   "includes": [],
   "metrics": {
     "files": {
       "value": 21,
-      "as_of": "2026-12-08T05:30:22-08:00"
+      "as_of": "2026-11-23T17:09:40Z"
     },
     "tests": {
       "value": 2,
-      "as_of": "2026-12-08T05:30:22-08:00"
+      "as_of": "2026-11-23T17:09:40Z"
     }
   }
 }
