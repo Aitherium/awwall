@@ -15,6 +15,7 @@ HOSTS_BLOCK_BEGIN = "# BEGIN AWWALL MANAGED BLOCKLIST"
 HOSTS_BLOCK_END = "# END AWWALL MANAGED BLOCKLIST"
 
 _TABLE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_CONSECUTIVE_ESCAPED_STARS = re.compile(r"(?:\\\*)+")
 
 
 class AllowRule(NamedTuple):
@@ -30,6 +31,14 @@ class DenyRule(NamedTuple):
 
 
 Rule = Union[AllowRule, DenyRule]
+
+
+def _has_control_or_whitespace(text: str) -> bool:
+    return any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in text)
+
+
+def _clean_comment(text: str) -> str:
+    return " ".join(str(text or "").replace("\r", " ").replace("\n", " ").split())
 
 
 def is_ip_or_cidr(value: str) -> bool:
@@ -62,9 +71,31 @@ def _validate_rule_fields(pattern: object, rule_type: object) -> Tuple[str, str]
     if rule_type not in VALID_RULE_TYPES:
         raise ValueError(f"Invalid rule_type: {rule_type}")
     cleaned = pattern.strip()
+    if _has_control_or_whitespace(cleaned):
+        raise ValueError(
+            f"Invalid rule pattern (contains whitespace or control chars): {pattern!r}"
+        )
     if rule_type == "cidr":
         cleaned = normalize_cidr(cleaned)
+    elif rule_type == "domain":
+        cleaned = cleaned.lstrip(".").rstrip(".")
+        if not cleaned:
+            raise ValueError(f"Invalid empty domain pattern: {pattern!r}")
+    else:
+        cleaned = cleaned.rstrip(".")
+        if not cleaned:
+            raise ValueError(f"Invalid empty rule pattern: {pattern!r}")
     return cleaned, rule_type
+
+
+def _validate_description(description: object) -> str:
+    if description is None:
+        return ""
+    if not isinstance(description, str):
+        raise ValueError("Rule description must be a string")
+    if "\n" in description or "\r" in description or "\x00" in description:
+        raise ValueError("Rule description must not contain newlines or NUL bytes")
+    return description
 
 
 def merge_hosts_file(existing_text: str, block_text: str) -> str:
@@ -117,7 +148,7 @@ class Policy:
             pattern, rule_type = _validate_rule_fields(
                 rule_dict.get("pattern"), rule_dict.get("rule_type")
             )
-            description = rule_dict.get("description", "")
+            description = _validate_description(rule_dict.get("description", ""))
             rules.append(AllowRule(pattern, rule_type, description))
 
         deny_rules: List[DenyRule] = []
@@ -127,7 +158,7 @@ class Policy:
             pattern, rule_type = _validate_rule_fields(
                 rule_dict.get("pattern"), rule_dict.get("rule_type")
             )
-            description = rule_dict.get("description", "")
+            description = _validate_description(rule_dict.get("description", ""))
             deny_rules.append(DenyRule(pattern, rule_type, description))
 
         return cls(rules=rules, deny_rules=deny_rules, default_action=default_action)
@@ -141,15 +172,22 @@ class Policy:
         parsed raises, so a typo never silently opens the wall.
         """
         p = Path(path) if path else Path.home() / ".awwall" / "policy.json"
-        if not p.exists():
+        if not p.exists() and not p.is_symlink():
             return cls([])
         with open(p, encoding="utf-8") as f:
             return cls.from_dict(json.load(f))
 
     def check(self, host: str) -> Tuple[bool, Optional[Rule]]:
-        host = host.strip().lower()
-        if not host:
+        if not isinstance(host, str):
             return False, None
+        host = host.strip().lower()
+        if not host or _has_control_or_whitespace(host):
+            return False, None
+        # Normalize DNS trailing dot(s) so `example.com.` cannot bypass deny rules.
+        if not is_ip_or_cidr(host):
+            host = host.rstrip(".")
+            if not host or host.startswith(".") or ".." in host:
+                return False, None
         # Explicit deny rules ALWAYS take precedence over allow rules and default_action.
         for rule in self.deny_rules:
             if self._rule_matches(host, rule):
@@ -162,17 +200,19 @@ class Policy:
         return False, None
 
     def _rule_matches(self, host: str, rule: Rule) -> bool:
-        pattern = rule.pattern.lower()
+        pattern = rule.pattern.strip().lower()
         if rule.rule_type == "exact":
-            return host == pattern
+            return host == pattern.rstrip(".")
         elif rule.rule_type == "domain":
-            if host == pattern:
-                return True
-            if host.endswith("." + pattern):
-                return True
-            return False
+            dom = pattern.lstrip(".").rstrip(".")
+            if not dom:
+                return False
+            return host == dom or host.endswith("." + dom)
         elif rule.rule_type == "glob":
-            regex = re.escape(pattern).replace(r"\*", ".*")
+            glob_pat = pattern.rstrip(".")
+            if not glob_pat:
+                return False
+            regex = _CONSECUTIVE_ESCAPED_STARS.sub(".*", re.escape(glob_pat))
             return bool(re.fullmatch(regex, host))
         elif rule.rule_type == "cidr":
             candidate = host[1:-1] if host.startswith("[") and host.endswith("]") else host
@@ -180,9 +220,29 @@ class Policy:
                 net = ipaddress.ip_network(pattern, strict=False)
                 if "/" in candidate:
                     other = ipaddress.ip_network(candidate, strict=False)
-                    return other.version == net.version and other.subnet_of(net)
+                    if other.version == net.version:
+                        return other.subnet_of(net)
+                    if (
+                        isinstance(other, ipaddress.IPv6Network)
+                        and net.version == 4
+                        and other.network_address.ipv4_mapped is not None
+                        and other.broadcast_address.ipv4_mapped is not None
+                    ):
+                        return (
+                            other.network_address.ipv4_mapped in net
+                            and other.broadcast_address.ipv4_mapped in net
+                        )
+                    return False
                 addr = ipaddress.ip_address(candidate)
-                return addr.version == net.version and addr in net
+                if addr.version == net.version:
+                    return addr in net
+                if (
+                    isinstance(addr, ipaddress.IPv6Address)
+                    and addr.ipv4_mapped is not None
+                    and net.version == 4
+                ):
+                    return addr.ipv4_mapped in net
+                return False
             except ValueError:
                 return False
         return False
@@ -232,12 +292,12 @@ class Policy:
         hosts = set()
         for rule in self.deny_rules:
             if rule.rule_type == "exact":
-                h = rule.pattern.strip().lower().lstrip(".")
-                if h and not is_ip_or_cidr(h):
+                h = rule.pattern.strip().lower().lstrip(".").rstrip(".")
+                if h and not _has_control_or_whitespace(h) and not is_ip_or_cidr(h):
                     hosts.add(h)
             elif rule.rule_type == "domain":
-                h = rule.pattern.strip().lower().lstrip(".")
-                if h and not is_ip_or_cidr(h):
+                h = rule.pattern.strip().lower().lstrip(".").rstrip(".")
+                if h and not _has_control_or_whitespace(h) and not is_ip_or_cidr(h):
                     hosts.add(h)
                     if not h.startswith("www.") and h.count(".") == 1:
                         hosts.add(f"www.{h}")
@@ -267,8 +327,12 @@ class Policy:
 
         for rule in self.rules:
             if rule.rule_type in ("exact", "domain"):
-                comment = f" # {rule.description}" if rule.description else ""
-                lines.append(f"127.0.0.1 {rule.pattern}{comment}")
+                pat = rule.pattern.strip().lstrip(".").rstrip(".")
+                if not pat or _has_control_or_whitespace(pat):
+                    continue
+                desc = _clean_comment(rule.description)
+                comment = f" # {desc}" if desc else ""
+                lines.append(f"127.0.0.1 {pat}{comment}")
 
         blocklist = self.to_hosts_blocklist()
         if blocklist:
@@ -362,13 +426,16 @@ class Policy:
                 "# Default: DROP outbound",
                 "iptables -P OUTPUT DROP",
                 "iptables -P FORWARD DROP",
+                "ip6tables -P OUTPUT DROP",
+                "ip6tables -P FORWARD DROP",
                 "",
                 "# Allow localhost",
                 "iptables -A OUTPUT -d 127.0.0.1 -j ACCEPT",
-                "iptables -A OUTPUT -d ::1 -j ACCEPT",
+                "ip6tables -A OUTPUT -d ::1 -j ACCEPT",
                 "",
                 "# Allow related/established",
                 "iptables -A OUTPUT -m state --state ESTABLISHED,RELATED -j ACCEPT",
+                "ip6tables -A OUTPUT -m state --state ESTABLISHED,RELATED -j ACCEPT",
                 "",
             ])
 
@@ -389,18 +456,22 @@ class Policy:
         if self.rules:
             lines.append("# Rules (requires DNS A/AAAA record resolution)")
             for rule in self.rules:
-                comment = f" # {rule.description}" if rule.description else ""
+                pat = _clean_comment(rule.pattern)
+                desc = _clean_comment(rule.description)
+                comment = f" # {desc}" if desc else ""
                 if rule.rule_type == "exact":
-                    lines.append(f"# EXACT: {rule.pattern}{comment}")
-                    lines.append(f"# iptables -A OUTPUT -d <IP-of-{rule.pattern}> -j ACCEPT")
+                    lines.append(f"# EXACT: {pat}{comment}")
+                    lines.append(f"# iptables -A OUTPUT -d <IP-of-{pat}> -j ACCEPT")
                 elif rule.rule_type == "domain":
-                    lines.append(f"# DOMAIN: {rule.pattern}{comment}")
-                    lines.append(f"# iptables -A OUTPUT -d <IP-of-*.{rule.pattern}> -j ACCEPT")
+                    lines.append(f"# DOMAIN: {pat}{comment}")
+                    lines.append(f"# iptables -A OUTPUT -d <IP-of-*.{pat}> -j ACCEPT")
                 elif rule.rule_type == "glob":
-                    lines.append(f"# GLOB: {rule.pattern}{comment}")
-                    lines.append(f"# iptables -A OUTPUT -d <IP-matching-{rule.pattern}> -j ACCEPT")
+                    lines.append(f"# GLOB: {pat}{comment}")
+                    lines.append(f"# iptables -A OUTPUT -d <IP-matching-{pat}> -j ACCEPT")
                 elif rule.rule_type == "cidr":
-                    lines.append(f"iptables -A OUTPUT -d {rule.pattern} -j ACCEPT{comment}")
+                    net = ipaddress.ip_network(rule.pattern.strip().strip("[]"), strict=False)
+                    tool = "ip6tables" if net.version == 6 else "iptables"
+                    lines.append(f"{tool} -A OUTPUT -d {net} -j ACCEPT{comment}")
 
         return "\n".join(lines) + "\n"
 

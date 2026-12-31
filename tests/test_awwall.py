@@ -1,12 +1,18 @@
 """Test suite for awwall."""
 
 import json
-import tempfile
-from pathlib import Path
 
 import pytest
 
-from awwall import Policy, AllowRule, DenyRule, merge_hosts_file, HOSTS_BLOCK_BEGIN, HOSTS_BLOCK_END
+from awwall import (
+    HOSTS_BLOCK_BEGIN,
+    HOSTS_BLOCK_END,
+    AllowRule,
+    DenyRule,
+    Policy,
+    merge_hosts_file,
+)
+
 
 class TestAllowRule:
     """Test AllowRule creation."""
@@ -420,6 +426,78 @@ class TestDenyAndCIDR:
         assert "100.64.0.1 dgx-spark" in once
         assert once.count(HOSTS_BLOCK_BEGIN) == 1
         assert once.count(HOSTS_BLOCK_END) == 1
+
+
+class TestSecurityHardening:
+    """Tests for bypass resistance and emitter/CLI injection defenses."""
+
+    def test_trailing_dot_fqdn_cannot_bypass_deny_rules(self):
+        policy = Policy(
+            deny_rules=[
+                DenyRule("anthropic.com", "domain"),
+                DenyRule("evil.example", "exact"),
+            ],
+            default_action="allow",
+        )
+        assert policy.check("anthropic.com.")[0] is False
+        assert policy.check("api.anthropic.com.")[0] is False
+        assert policy.check("evil.example.")[0] is False
+        assert policy.check(".")[0] is False
+        assert policy.check("bad..example.com")[0] is False
+
+    def test_ipv4_mapped_ipv6_cannot_bypass_ipv4_cidr_deny(self):
+        policy = Policy(
+            deny_rules=[DenyRule("160.79.104.0/21", "cidr")],
+            default_action="allow",
+        )
+        assert policy.check("::ffff:160.79.104.10")[0] is False
+        assert policy.check("[::ffff:160.79.104.10]")[0] is False
+        assert policy.check("::ffff:160.79.104.0/120")[0] is False
+        assert policy.check("::ffff:8.8.8.8")[0] is True
+
+    def test_newline_and_whitespace_injection_rejected_in_rules_and_descriptions(self):
+        with pytest.raises(ValueError):
+            Policy.from_dict({"rules": [{"pattern": "a.com\nrm -rf /", "rule_type": "exact"}]})
+        with pytest.raises(ValueError):
+            Policy.from_dict({
+                "rules": [{
+                    "pattern": "a.com",
+                    "rule_type": "exact",
+                    "description": "ok\nrm -rf /",
+                }]
+            })
+        policy = Policy(
+            rules=[AllowRule("2001:db8::/32", "cidr", "v6 allow")],
+            default_action="deny",
+        )
+        ipt = policy.to_iptables_format()
+        assert "ip6tables -A OUTPUT -d ::1 -j ACCEPT" in ipt
+        assert "iptables -A OUTPUT -d ::1" not in ipt
+        assert "ip6tables -A OUTPUT -d 2001:db8::/32 -j ACCEPT" in ipt
+
+    def test_cli_leading_dot_domain_emit_positional_and_service_name_traversal(
+        self, tmp_path, capsys
+    ):
+        from awwall.cli import main as cli_main
+
+        pf = str(tmp_path / "policy.json")
+        assert cli_main(["--policy-file", pf, "mode", "allow"]) == 0
+        assert cli_main(["--policy-file", pf, "deny", ".blocked.example"]) == 0
+        assert cli_main(["--policy-file", pf, "check", "sub.blocked.example"]) == 1
+        assert cli_main(["--policy-file", pf, "check", "blocked.example"]) == 1
+        capsys.readouterr()
+
+        # Both positional and --format work for emit (used by awsh)
+        assert cli_main(["--policy-file", pf, "emit", "json"]) == 0
+        emitted = json.loads(capsys.readouterr().out)
+        assert emitted["deny_rules"][0]["pattern"] == "blocked.example"
+        assert emitted["deny_rules"][0]["rule_type"] == "domain"
+
+        # Path traversal in --service-name must be refused with exit 2
+        assert cli_main([
+            "--policy-file", pf, "apply", "--dry-run", "--no-hosts",
+            "--install-service", "--service-name", "../../etc/cron.d/pwn.service",
+        ]) == 2
 
 
 if __name__ == "__main__":
