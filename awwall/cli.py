@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -10,11 +11,13 @@ import tempfile
 from pathlib import Path
 
 from awwall import (
-    AllowRule,
-    DenyRule,
     HOSTS_BLOCK_BEGIN,
     HOSTS_BLOCK_END,
+    AllowRule,
+    DenyRule,
     Policy,
+    _validate_description,
+    _validate_rule_fields,
     is_ip_or_cidr,
     merge_hosts_file,
     normalize_cidr,
@@ -25,6 +28,7 @@ DEFAULT_NFT_FILE = Path("/etc/awwall/awwall.nft")
 DEFAULT_HOSTS_FILE = Path("/etc/hosts")
 DEFAULT_TABLE_NAME = "awwall_blocklist"
 DEFAULT_SERVICE_NAME = "awwall-firewall.service"
+_SERVICE_NAME_RE = re.compile(r"^[A-Za-z0-9_.@-]{1,128}\.service$")
 
 
 def load_policy(policy_file=None):
@@ -35,7 +39,7 @@ def load_policy(policy_file=None):
     if isinstance(policy_file, str):
         policy_file = Path(policy_file)
 
-    if policy_file.exists():
+    if policy_file.exists() or policy_file.is_symlink():
         try:
             with open(policy_file, encoding="utf-8") as f:
                 data = json.load(f)
@@ -48,37 +52,31 @@ def load_policy(policy_file=None):
 
 
 def save_policy(policy, policy_file=None):
-    """Save policy to file."""
+    """Atomically save policy to file."""
     if policy_file is None:
         policy_file = DEFAULT_POLICY_FILE
 
     if isinstance(policy_file, str):
         policy_file = Path(policy_file)
 
-    policy_file.parent.mkdir(parents=True, exist_ok=True)
-
-    with open(policy_file, "w", encoding="utf-8") as f:
-        json.dump(policy.to_dict(), f, indent=2)
-        f.write("\n")
+    _atomic_write(policy_file, json.dumps(policy.to_dict(), indent=2) + "\n", mode=0o600)
 
 
 def _detect_rule_type(target: str, explicit_type=None, as_domain: bool = False) -> tuple[str, str]:
     """Return (normalized_pattern, rule_type)."""
+    stripped = target.strip()
     if explicit_type:
         rule_type = explicit_type
-    elif is_ip_or_cidr(target):
+    elif is_ip_or_cidr(stripped):
         rule_type = "cidr"
-    elif "*" in target:
+    elif "*" in stripped:
         rule_type = "glob"
-    elif target.startswith(".") or "." not in target:
-        rule_type = "domain" if "." not in target or target.startswith(".") else "exact"
+    elif stripped.startswith(".") or "." not in stripped:
+        rule_type = "domain" if "." not in stripped or stripped.startswith(".") else "exact"
     else:
         rule_type = "domain" if as_domain else "exact"
 
-    pattern = target.strip()
-    if rule_type == "cidr":
-        pattern = normalize_cidr(pattern)
-    return pattern, rule_type
+    return _validate_rule_fields(stripped, rule_type)
 
 
 def cmd_allow(args):
@@ -89,11 +87,12 @@ def cmd_allow(args):
 
     try:
         pattern, rule_type = _detect_rule_type(args.host, args.type, args.as_domain)
+        desc = _validate_description(args.description or "")
     except ValueError as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 2
 
-    new_rule = AllowRule(pattern, rule_type, args.description or "")
+    new_rule = AllowRule(pattern, rule_type, desc)
 
     for rule in policy.rules:
         if rule.pattern.lower() == pattern.lower() and rule.rule_type == rule_type:
@@ -114,11 +113,12 @@ def cmd_deny(args):
 
     try:
         pattern, rule_type = _detect_rule_type(args.target, args.type, args.as_domain)
+        desc = _validate_description(args.description or "")
     except ValueError as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 2
 
-    new_rule = DenyRule(pattern, rule_type, args.description or "")
+    new_rule = DenyRule(pattern, rule_type, desc)
 
     for rule in policy.deny_rules:
         if rule.pattern.lower() == pattern.lower() and rule.rule_type == rule_type:
@@ -239,22 +239,23 @@ def cmd_emit(args):
     if policy is None:
         return 2
 
-    if args.format == "hosts":
+    fmt = getattr(args, "format_pos", None) or args.format
+    if fmt == "hosts":
         output = policy.to_hosts_format()
-    elif args.format == "hosts-blocklist":
+    elif fmt == "hosts-blocklist":
         output = policy.to_hosts_blocklist()
-    elif args.format == "iptables":
+    elif fmt == "iptables":
         output = policy.to_iptables_format()
-    elif args.format == "nftables":
+    elif fmt == "nftables":
         try:
             output = policy.to_nftables_format(table_name=args.table)
         except ValueError as e:
             print(f"ERROR: {e}", file=sys.stderr)
             return 2
-    elif args.format == "json":
+    elif fmt == "json":
         output = json.dumps(policy.to_dict(), indent=2) + "\n"
     else:
-        print(f"Unknown format: {args.format}", file=sys.stderr)
+        print(f"Unknown format: {fmt}", file=sys.stderr)
         return 1
 
     if args.output:
@@ -262,7 +263,7 @@ def cmd_emit(args):
         out_path.parent.mkdir(parents=True, exist_ok=True)
         with open(out_path, "w", encoding="utf-8") as f:
             f.write(output)
-        print(f"Wrote {args.format} format to {args.output}")
+        print(f"Wrote {fmt} format to {args.output}")
         return 0
     else:
         print(output, end="")
@@ -295,7 +296,15 @@ def cmd_list(args):
     return 0
 
 
+def _validate_service_name(name: str) -> str:
+    if not isinstance(name, str) or not _SERVICE_NAME_RE.fullmatch(name) or ".." in name:
+        raise ValueError(f"Invalid systemd service name: {name!r}")
+    return name
+
+
 def _render_systemd_unit(nft_bin: str, nft_file: Path, table_name: str) -> str:
+    if any(ch in str(nft_file) or ch in str(nft_bin) for ch in ("\n", "\r")):
+        raise ValueError("nft binary and file paths must not contain newlines")
     return f"""[Unit]
 Description=awwall Persistent Kernel Firewall Blocklist ({table_name})
 After=network-pre.target
@@ -317,9 +326,11 @@ def _atomic_write(path: Path, content: str, mode: int = 0o644) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
     try:
+        os.chmod(tmp_name, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(content)
-        os.chmod(tmp_name, mode)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp_name, path)
     except Exception:
         try:
@@ -376,16 +387,21 @@ def cmd_apply(args):
             print(f"Applied nftables table inet {table_name} ({len(v4)} IPv4, {len(v6)} IPv6 CIDRs) from {nft_file}")
 
         if args.install_service:
-            unit_path = Path("/etc/systemd/system") / args.service_name
-            unit_text = _render_systemd_unit(nft_bin, nft_file, table_name)
+            try:
+                svc_name = _validate_service_name(args.service_name)
+                unit_text = _render_systemd_unit(nft_bin, nft_file, table_name)
+            except ValueError as e:
+                print(f"ERROR: {e}", file=sys.stderr)
+                return 2
+            unit_path = Path("/etc/systemd/system") / svc_name
             if args.dry_run:
                 print(f"[dry-run] Would write systemd unit {unit_path}")
                 print(unit_text)
             else:
                 _atomic_write(unit_path, unit_text, mode=0o644)
                 subprocess.run(["systemctl", "daemon-reload"], check=True)
-                subprocess.run(["systemctl", "enable", "--now", args.service_name], check=True)
-                print(f"Enabled and started {args.service_name}")
+                subprocess.run(["systemctl", "enable", "--now", svc_name], check=True)
+                print(f"Enabled and started {svc_name}")
 
     if not args.no_hosts:
         block_text = policy.to_hosts_blocklist()
@@ -553,7 +569,7 @@ def cmd_self_test(args):
     return 0
 
 
-def main():
+def main(argv=None):
     """Main CLI entry point."""
     # GENERATED doctor intercept (gen_aw_doctor.py) -- do not edit
     _dv = locals().get("argv")
@@ -624,6 +640,12 @@ def main():
     # emit command
     emit_parser = subparsers.add_parser("emit", help="Emit policy in different formats")
     emit_parser.add_argument(
+        "format_pos",
+        nargs="?",
+        choices=["hosts", "hosts-blocklist", "iptables", "nftables", "json"],
+        help="Optional positional output format",
+    )
+    emit_parser.add_argument(
         "--format",
         choices=["hosts", "hosts-blocklist", "iptables", "nftables", "json"],
         default="json",
@@ -656,7 +678,7 @@ def main():
     list_parser = subparsers.add_parser("list", help="List all rules in the policy")
     list_parser.set_defaults(func=cmd_list)
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if args.self_test:
         return cmd_self_test(args)
